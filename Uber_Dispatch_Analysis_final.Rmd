@@ -1,0 +1,582 @@
+---
+title: "Predicting and Preventing Failed Uber Bookings"
+subtitle: "MKTG 580R: Data Mining Techniques in Marketing"
+author: "Group 4: Kulsum Chandoo, Riya Jassi, Katie Wong, Noorma Mokarram, Broderick Weiss"
+date: "2026-12-13"
+output: 
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.width = 9, fig.height = 5)
+options(scipen = 999)
+```
+
+```{r packages}
+library(openxlsx)
+library(dplyr)
+library(MASS)
+library(caret)
+library(epiDisplay)
+library(ROCR)
+library(rpart)
+library(rpart.plot)
+library(randomForest)
+library(forecast)
+
+# Colors: grey = normal activity, red = driver-side failure, orange = customer-side failure 
+col_grey = "#9E9E9E"
+col_dark = "#4D4D4D"
+col_driver = "#D7263D"
+col_customer = "#F28C28"
+```
+
+# Data Preperation 
+
+```{r load}
+data = read.xlsx("ncr_ride_bookings.xlsx", sheet = "ncr_ride_bookings")
+dim(data)
+str(data)
+```
+
+
+```{r clean}
+data[data == "null"] = NA
+data$Booking.ID = gsub('"', "", data$Booking.ID)
+data$Customer.ID = gsub('"', "", data$Customer.ID)
+
+num_vars = c("Avg.VTAT", "Avg.CTAT", "Booking.Value", "Ride.Distance", "Driver.Ratings", "Customer.Rating")
+for (v in num_vars) {
+  data[, v] = as.numeric(data[, v])
+}
+
+data$Dare = as.Date(as.numeric(data$Date), origin = "1899-12-30")
+data$Hour = floor((as.numeric(data$Time) %% 1) * 24 + 0.0001)
+range(data$Date)
+```
+
+```{r missing}
+data %>%
+  group_by(Booking.Status) %>%
+  summarise(Bookings = n(),
+            Missing_VTAT = sum(is.na(Avg.VTAT)),
+            Missing_Booking_Value = sum(is.na(Booking.Value)),
+            Missing_Ride_Distance = sum(is.na(Ride.Distance)))
+```
+
+```{r}
+class(data$Date)
+head(data$Date)
+```
+
+
+```{r new-variables}
+data$Date = as.Date(data$Date, origin = "1899-12-30")
+data$Weekday = factor(weekdays(data$Date),
+                      levels = c("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"))
+data$Month = as.numeric(format(data$Date, "%m"))
+
+data$Failed = ifelse(data$Booking.Status %in% c("Cancelled by Driver", "Cancelled by Customer", "No Driver Found"), 1, 0)
+data$Driver_Cancel = ifelse(data$Booking.Status == "Cancelled by Driver", 1, 0)
+data$Cust_Cancel = ifelse(data$Booking.Status == "Cancelled by Customer", 1, 0)
+data$No_Driver = ifelse(data$Booking.Status == "No Driver Found", 1, 0)
+
+hourly_volume = table(data$Hour)
+peak_hours = as.numeric(names(hourly_volume)[hourly_volume >= quantile(as.numeric(hourly_volume), 0.75)])
+peak_hours
+data$Peak = ifelse(data$Hour %in% peak_hours, "Peak", "Off-Peak")
+
+data$Vehicle.Type = as.factor(data$Vehicle.Type)
+data$Hour_f = as.factor(data$Hour)
+```
+
+The peak hours are 10 AM and 4 PM to 8 PM. These six hours carry the most bookings. 
+
+# Exploratory Analysis 
+
+## How often do bookings fail?
+
+```{r kpis}
+kpi = data.frame(
+  Measure = c("Total bookings", "Completion rate (%)", "Dispatch failure rate (%)",
+              "Cancelled by driver (%)", "No driver found (%)", "Cancelled by customer (%)",
+              "Incomplete (%)", "Booking value earned (Rs millions)"),
+  Value = c(nrow(data),
+            round(mean(data$Booking.Status == "Completed") * 100, 1),
+            round(mean(data$Failed) * 100, 1),
+            round(mean(data$Driver_Cancel) * 100, 1),
+            round(mean(data$No_Driver) * 100, 1),
+            round(mean(data$Cust_Cancel) * 100, 1),
+            round(mean(data$Booking.Status == "Incomplete") * 100, 1),
+            round(sum(data$Booking.Value[data$Booking.Status == "Completed"]) / 1000000, 2)))
+knitr::kable(kpi)
+```
+
+
+```{r status-chart}
+status_counts = sort(table(data$Booking.Status), decreasing = TRUE)
+status_cols = ifelse(names(status_counts) == "Completed", col_grey,
+              ifelse(names(status_counts) %in% c("Cancelled by Driver", "No Driver Found"), col_driver,
+              ifelse(names(status_counts) == "Cancelled by Customer", col_customer, col_dark)))
+bp = barplot(status_counts, col = status_cols, las = 1, cex.names = 0.8,
+             ylim = c(0, max(status_counts) * 1.15),
+             main = "Bookings by Status (2024)", ylab = "Number of bookings")
+text(bp, status_counts, paste0(round(status_counts / nrow(data) * 100, 1), "%"), pos = 3)
+```
+
+## When do booings fail?
+
+```{r hourly-chart, fig.height = 5.5}
+hour_summary = data %>%
+  group_by(Hour) %>%
+  summarise(Bookings = n(), Failure_Rate = mean(Failed) * 100)
+
+par(mar = c(5, 5, 4, 5))
+bp = barplot(hour_summary$Bookings, names.arg = hour_summary$Hour, las = 1,
+             col = ifelse(hour_summary$Hour %in% peak_hours, col_dark, col_grey),
+             main = "Booking Volume and Failure Rate by Hour",
+             xlab = "Hour of day", ylab = "Number of bookings")
+par(new = TRUE)
+plot(bp, hour_summary$Failure_Rate, type = "o", pch = 19, lwd = 2, col = col_driver,
+     axes = FALSE, xlab = "", ylab = "", ylim = c(0, 50), xlim = par("usr")[1:2], xaxs = "i")
+axis(4, las = 1, col.axis = col_driver)
+mtext("Failure rate (%)", side = 4, line = 3, col = col_driver)
+legend("topleft", c("Peak-hour volume", "Off-peak volume", "Failure rate"),
+       fill = c(col_dark, col_grey, NA), border = c("black", "black", NA),
+       lty = c(NA, NA, 1), pch = c(NA, NA, 19), col = c(NA, NA, col_driver), bty = "n", cex = 0.8)
+par(mar = c(5, 4, 4, 2))
+```
+
+
+```{r heatmap}
+heat = tapply(data$Failed, list(data$Hour, data$Weekday), mean) * 100
+par(mar = c(5, 6, 4, 2))
+image(x = 0:23, y = 1:7, z = heat, col = colorRampPalette(c("white", col_driver))(20),
+      axes = FALSE, xlab = "Hour of day", ylab = "",
+      main = "Failure Rate (%) by Day of Week and Hour")
+axis(1, at = 0:23)
+axis(2, at = 1:7, labels = colnames(heat), las = 1)
+box()
+par(mar = c(5, 4, 4, 2))
+
+```
+
+
+## Where and for which vehicles do bookings fail 
+
+```{r zones-vehicles, fig.height= 6}
+zone_summary = data %>%
+  group_by(Pickup.Location) %>%
+  summarise(Bookings = n(),
+            Driver_Side = mean(Driver_Cancel + No_Driver) * 100,
+            Customer_Side = mean(Cust_Cancel) * 100,
+            Failure_Rate = mean(Failed) * 100) %>%
+  arrange(desc(Failure_Rate))
+range(zone_summary$Failure_Rate)
+
+top15 = zone_summary[15:1, ]
+par(mar = c(5, 11, 4, 2))
+barplot(t(as.matrix(top15[, c("Driver_Side", "Customer_Side")])), horiz = TRUE,
+        names.arg = top15$Pickup.Location, las = 1, cex.names = 0.8, xlim = c(0, 50),
+        col = c(col_driver, col_customer),
+        main = "Top 15 Pickup Zones by Failure Rate", xlab = "Failure rate (%)")
+abline(v = mean(data$Failed) * 100, lty = 2)
+legend("bottomright", c("Driver-side", "Customer-side", "Citywide rate"),
+       fill = c(col_driver, col_customer, NA), border = c("black", "black", NA),
+       lty = c(NA, NA, 2), bty = "n", cex = 0.8)
+par(mar = c(5, 4, 4, 2))
+```
+
+
+```{r vehicles}
+data %>%
+  group_by(Vehicle.Type) %>%
+  summarise(Bookings = n(), Failure_Rate = round(mean(Failed) * 100, 1)) %>%
+  arrange(desc(Failure_Rate))
+```
+
+
+# Predicting Failed Bookings 
+
+## Variables and data partition 
+
+To predict failure, we only use information that is knows at the moment of booking: hour, day of week, month and vehicle type. Booking value, 
+distance, ratings and payment method exist only for rides that actually happened. Pickup zone has 176 categories, which is more than a random
+forest can handle, so we study zones separately with clustering in section 7. 
+
+We split the data into 60% training and 40% validation. 
+
+```{r partition}
+var_select = c("Failed", "Hour_f", "Weekday", "Month", "Vehicle.Type")
+
+set.seed(100)
+train_index = sample(c(1:nrow(data)[1]), nrow(data)[1] * 0.6)
+train_data = data[train_index, ]
+valid_data = data[-train_index, ]
+train_df = train_data[, var_select]
+valid_df = valid_data[, var_select]
+
+cutoff = mean(train_df$Failed)
+cutoff
+```
+
+
+```{r evaluate-function}
+evaluate = function(prob, actual, cutoff) {
+  cm = confusionMatrix(factor(ifelse(prob > cutoff, 1, 0), levels = c(0, 1)), as.factor(actual), positive = "1")
+  auc = performance(prediction(prob, actual), "auc")@y.values[[1]]
+  round(c(Accuracy = cm$overall[["Accuracy"]], Sensitivity = cm$byClass[["Sensitivity"]],
+          Specificity = cm$byClass[["Specificity"]], AUC = auc), 3)
+}
+```
+
+
+## Logistic regression 
+
+```{r logistic}
+logit_full = glm(Failed ~ ., data = train_df, family = "binomial")
+summary(logit_full)
+
+logit_step = stepAIC(logit_full, direction = "backward", trace = FALSE)
+summary(logit_step)
+```
+
+In the full model, only Saturday is significant at the 5% level, and its effect is small. Backward elimination removes every variable and leaves only the intercept. None of hour, day, month, or vehicle type improves the model enough to keep. An intercept-only model predicts the same 32%
+chance for every booking, so we evaluate the full model's predictions instead. 
+
+```{r logistic-predict}
+logit_prob = predict(logit_full, newdata = valid_df, type = "response")
+summary(logit_prob)
+confusionMatrix(factor(ifelse(logit_prob > cutoff, 1, 0), levels = c(0, 1)), as.factor(valid_df$Failed), positive = "1")
+```
+
+Even in the full model, the predicted probabilities fall in a narrow band around 32%, so the model gives nearly every booking the same chance 
+of failing. 
+
+## Decision tree 
+
+```{r tree}
+tree = rpart(Failed ~ ., data = train_df, method="class")
+tree
+tree_prob = predict(tree, valid_df, type = "prob")[, "1"]
+```
+
+
+## Random forest 
+
+```{r random-forest}
+set.seed(100)
+rf_train = train_df[sample(c(1:nrow(train_df)), 30000), ]
+rf_train$Failed = as.factor(rf_train$Failed)
+
+rf_model = randomForest(Failed ~ ., data = rf_train, ntree = 200, mtry = 2, importance = TRUE)
+rf_model
+rf_prob = predict(rf_model, valid_df, type = "prob")[, "1"]
+```
+
+## Adding driver arrival time 
+
+```{r vtat-model}
+vtat_train = train_data[!is.na(train_data$Avg.VTAT), c(var_select, "Avg.VTAT")]
+vtat_valid = valid_data[!is.na(valid_data$Avg.VTAT), c(var_select, "Avg.VTAT")]
+cutoff_vtat = mean(vtat_train$Failed)
+
+set.seed(100)
+rf_vtat_train = vtat_train[sample(c(1:nrow(vtat_train)), 30000), ]
+rf_vtat_train$Failed = as.factor(rf_vtat_train$Failed)
+
+rf_vtat = randomForest(Failed ~ ., data = rf_vtat_train, ntree = 200, mtry = 2, importance = TRUE)
+rf_vtat
+rf_vtat_prob = predict(rf_vtat, vtat_valid, type = "prob")[, "1"]
+
+varImpPlot(rf_vtat, main = "Random Forest with VTAT: Variable Importance", col = col_driver, pch = 19)
+
+```
+
+## Model comparison 
+
+```{r comparison}
+model_results = rbind(
+  "Logistic regression" = evaluate(logit_prob, valid_df$Failed, cutoff),
+  "Decision tree" = evaluate(tree_prob, valid_df$Failed, cutoff),
+  "Random forest" = evaluate(rf_prob, valid_df$Failed, cutoff),
+  "Random forest + VTAT" = evaluate(rf_vtat_prob, vtat_valid$Failed, cutoff_vtat))
+knitr::kable(model_results)
+```
+
+
+```{r gains-chart, fig.width=7, fig.height=6}
+plot(performance(prediction(logit_prob, valid_df$Failed), "tpr", "rpp"), col = col_grey, lwd = 2,
+     main = "Cumulative Gains Chart")
+plot(performance(prediction(rf_prob, valid_df$Failed), "tpr", "rpp"), col = "black", lwd = 2, add = TRUE)
+plot(performance(prediction(rf_vtat_prob, vtat_valid$Failed), "tpr", "rpp"), col = col_driver, lwd = 2, add = TRUE)
+abline(0, 1, lty = 2)
+legend("bottomright", c("Logistic regression", "Random forest", "Random forest + VTAT", "Random guess"),
+       col = c(col_grey, "black", col_driver, "black"), lty = c(1, 1, 1, 2), lwd = 2, bty = "n", cex = 0.8)
+```
+
+
+# Booking Value at Risk 
+
+```{r value-at-risk}
+completed = data[data$Booking.Status == "Completed", ]
+failed = data[data$Failed == 1, ]
+
+avg_fare = completed %>%
+  group_by(Vehicle.Type) %>%
+  summarise(Avg_Fare = mean(Booking.Value))
+avg_fare
+
+failed = left_join(failed, avg_fare, by = "Vehicle.Type")
+total_at_risk = sum(failed$Avg_Fare)
+total_earned = sum(completed$Booking.Value)
+total_at_risk / 1000000
+total_earned / 1000000
+```
+
+
+```{r fare-regression}
+set.seed(100)
+fare_index = sample(c(1:nrow(completed)), nrow(completed) * 0.6)
+fare_train = completed[fare_index, c("Booking.Value", "Vehicle.Type", "Hour_f", "Weekday", "Month")]
+fare_valid = completed[-fare_index, c("Booking.Value", "Vehicle.Type", "Hour_f", "Weekday", "Month")]
+
+fare_lm = lm(Booking.Value ~ ., data = fare_train)
+fare_step = step(fare_lm, direction = "both", trace = 0)
+summary(fare_step)
+accuracy(predict(fare_step, fare_valid), fare_valid$Booking.Value)
+
+regression_at_risk = sum(predict(fare_step, failed))
+regression_at_risk / 1000000
+```
+
+
+## Peak vs off-peak hours 
+
+```{r peak}
+peak_summary = data %>%
+  group_by(Peak) %>%
+  summarise(Hours = n_distinct(Hour),
+            Bookings = n(),
+            Failed_Bookings = sum(Failed),
+            Failure_Rate = round(mean(Failed) * 100, 1))
+peak_value = failed %>%
+  group_by(Peak) %>%
+  summarise(Value_At_Risk_Millions = round(sum(Avg_Fare) / 1000000, 2))
+peak_summary = left_join(peak_summary, peak_value, by = "Peak")
+peak_summary$Share_Of_Value_At_Risk = round(peak_summary$Value_At_Risk_Millions / sum(peak_summary$Value_At_Risk_Millions) * 100, 1)
+knitr::kable(peak_summary)
+
+prop.test(x = peak_summary$Failed_Bookings, n = peak_summary$Bookings)
+```
+
+```{r value-by-hour}
+hour_value = failed %>%
+  group_by(Hour) %>%
+  summarise(Value_At_Risk = sum(Avg_Fare))
+barplot(hour_value$Value_At_Risk / 1000000, names.arg = hour_value$Hour, las = 1,
+        col = ifelse(hour_value$Hour %in% peak_hours, col_driver, col_grey),
+        main = "Estimated Booking Value at Risk by Hour",
+        xlab = "Hour of day", ylab = "Value at risk (Rs millions)")
+legend("topleft", c("Peak hour", "Off-peak hour"), fill = c(col_driver, col_grey), bty = "n")
+```
+
+```{r peak-numbers, include = FALSE}
+peak_share = peak_summary$Share_Of_Value_At_Risk[peak_summary$Peak == "Peak"]
+peak_value_m = peak_summary$Value_At_Risk_Millions[peak_summary$Peak == "Peak"]
+one_point_value = nrow(date) * 0.01 * mean(failed$Avg_Fare)
+```
+
+# Driver Arrival Time and Customer Cancellations 
+
+```{r vtat-data}
+vtat_data = data[!is.na(data$Avg.VTAT), ]
+nrow(vtat_data)
+mean(vtat_data$Cust_Cancel)
+
+vtat_data %>%
+  group_by(Booking.Status) %>%
+  summarise(Bookings = n(), Mean_VTAT = round(mean(Avg.VTAT), 2),
+            Min_VTAT = min(Avg.VTAT), Max_VTAT = max(Avg.VTAT))
+
+boxplot(Avg.VTAT ~ Booking.Status, data = vtat_data, cex.axis = 0.8,
+        col = c(col_customer, col_driver, col_grey, col_dark),
+        main = "Driver Arrival Time by Booking Status", xlab = "", ylab = "Avg VTAT (minutes)")
+
+t.test(vtat_data$Avg.VTAT[vtat_data$Booking.Status == "Cancelled by Customer"],
+       vtat_data$Avg.VTAT[vtat_data$Booking.Status == "Completed"])
+```
+
+## Logistic regression 
+
+```{r vtat-logistic}
+set.seed(100)
+vtat_index = sample(c(1:nrow(vtat_data)), nrow(vtat_data) * 0.6)
+vtat_train2 = vtat_data[vtat_index, c("Cust_Cancel", "Avg.VTAT", "Hour_f", "Vehicle.Type")]
+vtat_valid2 = vtat_data[-vtat_index, c("Cust_Cancel", "Avg.VTAT", "Hour_f", "Vehicle.Type")]
+
+cancel_logit = glm(Cust_Cancel ~ Avg.VTAT, data = vtat_train2, family = "binomial")
+summary(cancel_logit)
+logistic.display(cancel_logit)
+
+cancel_logit2 = glm(Cust_Cancel ~ Avg.VTAT + Hour_f + Vehicle.Type, data = vtat_train2, family = "binomial")
+summary(cancel_logit2)
+
+cancel_prob = predict(cancel_logit, newdata = vtat_valid2, type = "response")
+confusionMatrix(factor(ifelse(cancel_prob > mean(vtat_train2$Cust_Cancel), 1, 0), levels = c(0, 1)),
+                as.factor(vtat_valid2$Cust_Cancel), positive = "1")
+```
+
+```{r odds, inclue = FALSE}
+odds_ratio = exp(coef(cancel_logit)["Avg.VTAT"])
+```
+
+## Is there a tipping point?
+
+```{r vtat-minute}
+vtat_data$VTAT_Minute = floor(vtat_data$Avg.VTAT)
+minute_rates = vtat_data %>%
+  group_by(VTAT_Minute) %>%
+  summarise(Bookings = n(),
+            Cust_Cancel_Rate = mean(Cust_Cancel) * 100,
+            Driver_Cancel_Rate = mean(Driver_Cancel) * 100)
+
+plot(minute_rates$VTAT_Minute, minute_rates$Cust_Cancel_Rate, type = "o", pch = 19, lwd = 2,
+     col = col_customer, ylim = c(0, 100), las = 1,
+     main = "Cancellation Rate by Driver Arrival Time",
+     xlab = "Driver arrival time (minutes)", ylab = "Share of bookings (%)")
+lines(minute_rates$VTAT_Minute, minute_rates$Driver_Cancel_Rate, type = "o", pch = 17, lwd = 2, col = col_driver)
+abline(v = 15, lty = 3)
+legend("topleft", c("Customer cancellation %", "Driver cancellation %"),
+       col = c(col_customer, col_driver), lty = 1, pch = c(19, 17), bty = "n", cex = 0.8)
+```
+
+```{r vtat-tree}
+vtat_tree = rpart(Cust_Cancel ~ Avg.VTAT, data = vtat_train2, method = "class", cp = 0.001, minsplit = 100)
+vtat_tree
+prp(vtat_tree, type = 1, extra = 1, under = TRUE, split.font = 1, varlen = -10,
+    main = "Wait-Time Cutoff for Customer Cancellation")
+
+first_cut = vtat_tree$splits[1, "index"]
+vtat_data$Above_Cut = ifelse(vtat_data$Avg.VTAT >= first_cut, "Above cutoff", "Below cutoff")
+vtat_data %>%
+  group_by(Above_Cut) %>%
+  summarise(Bookings = n(), Cust_Cancel_Rate = round(mean(Cust_Cancel) * 100, 1))
+```
+
+
+# Pickup Zone Clusters 
+
+```{r zone-data}
+zone_data = data %>%
+  group_by(Pickup.Location) %>%
+  summarise(Bookings = n(),
+            Failure_Rate = mean(Failed) * 100,
+            Driver_Cancel_Rate = mean(Driver_Cancel) * 100,
+            Cust_Cancel_Rate = mean(Cust_Cancel) * 100,
+            Avg_Fare = mean(Booking.Value[Booking.Status == "Completed"]),
+            Avg_VTAT = mean(Avg.VTAT, na.rm = TRUE))
+zone_data = as.data.frame(zone_data)
+summary(zone_data[, -1])
+
+cluster_vars = c("Bookings", "Failure_Rate", "Driver_Cancel_Rate", "Cust_Cancel_Rate", "Avg_Fare", "Avg_VTAT")
+zone_norm = scale(zone_data[, cluster_vars])
+
+```
+
+```{r elbow}
+set.seed(100)
+wss = rep(0, 10)
+for (k in 1:10) {
+  wss[k] = kmeans(zone_norm, centers = k, nstart = 25)$tot.withinss
+}
+plot(1:10, wss, type = "o", pch = 19, lwd = 2, col = col_dark, las = 1,
+     main = "Elbow Plot", xlab = "Number of clusters (k)", ylab = "Total within-cluster sum of squares")
+abline(v = 4, lty = 2, col = col_driver)
+```
+
+```{r kmeans}
+set.seed(100)
+zone_km = kmeans(zone_norm, centers = 4, nstart = 25)
+zone_km$size
+round(zone_km$centers, 2)
+```
+
+
+```{r cluster-profiles}
+cluster_names = c("Fast-pickup zones", "High-fare zones", "Low driver-cancel zones", "Driver-cancel hotspots")
+zone_data$Cluster = cluster_names[zone_km$cluster]
+
+cluster_profile = zone_data %>%
+  group_by(Cluster) %>%
+  summarise(Zones = n(),
+            Bookings = round(mean(Bookings)),
+            Failure_Rate = round(mean(Failure_Rate), 1),
+            Driver_Cancel_Rate = round(mean(Driver_Cancel_Rate), 1),
+            Cust_Cancel_Rate = round(mean(Cust_Cancel_Rate), 1),
+            Avg_Fare = round(mean(Avg_Fare)),
+            Avg_VTAT = round(mean(Avg_VTAT, 2))
+  )
+knitr::kable(cluster_profile)
+
+profile_cols = c(col_dark, col_driver, "#F4B6BF", col_customer, col_grey, "#2E86AB")
+barplot(t(zone_km$centers), beside = TRUE, names.arg = cluster_names, las = 1, col = profile_cols,
+        cex.names = 0.8, main = "Cluster Profiles (standardised averages)", ylab = "z-score (0 = average zone)")
+abline(h = 0)
+legend("topleft", c("Bookings", "Failure rate", "Driver cancel", "Customer cancel", "Avg fare", "Avg VTAT"),
+       fill = profile_cols, bty = "n", cex = 0.7)
+
+# Highest-failure zones in the driver-cancel hotspot cluster
+hotspots = zone_data[zone_data$Cluster == "Driver-cancel hotspots", ]
+head(hotspots[order(-hotspots$Failure_Rate), c("Pickup.Location", "Bookings", "Failure_Rate", "Driver_Cancel_Rate")], 10)
+```
+
+
+```{r hotspot-numbers, include = FALSE}
+hot = cluster_profile[cluster_profile$Cluster == "Driver-cancel hotspots", ]
+```
+
+
+# Forecasting Monthly Failed Bookings 
+
+```{r monthly}
+monthly = data %>%
+  group_by(Month) %>%
+  summarise(Bookings = n(), Failed_Bookings = sum(Failed), Failure_Rate = round(mean(Failed) * 100, 1))
+monthly
+
+failed_ts = ts(monthly$Failed_Bookings, start = c(2024, 1), frequency = 12)
+train_ts = window(failed_ts, end = c(2024, 9))
+valid_ts = window(failed_ts, start = c(2024, 10))
+
+naive_model = naive(train_ts, h = 3)
+ses_model = ses(train_ts, h = 3)
+trend_model = forecast(tslm(train_ts ~ trend), h = 3)
+
+forecast_compare = rbind(
+  "Naive" = accuracy(naive_model, valid_ts)["Test set", c("RMSE", "MAPE")],
+  "Simple exponential smoothing" = accuracy(ses_model, valid_ts)["Test set", c("RMSE", "MAPE")],
+  "Linear trend" = accuracy(trend_model, valid_ts)["Test set", c("RMSE", "MAPE")])
+knitr::kable(round(forecast_compare, 2))
+```
+
+
+```{r final-forecast}
+final_fc = naive(failed_ts, h = 6)
+final_fc
+plot(final_fc, main = "Forecast of Monthly Failed Bookings (Naive Model)",
+     xlab = "Month", ylab = "Failed bookings", las = 1, fcol = col_dark, shadecols = c("gray85", "gray70"))
+lines(failed_ts, type = "o", pch = 19, col = col_driver)
+
+```
+
+
+
+
+
+
+
